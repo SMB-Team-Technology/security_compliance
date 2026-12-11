@@ -1,0 +1,54 @@
+# Non-secret Helm values for running Probo on GKE behind Google's external
+# HTTP(S) load balancer with a Google-managed TLS certificate.
+#
+# Used by .github/workflows/deploy-gcp.yaml together with the upstream chart
+# (getprobo/probo, contrib/helm/charts/probo, pinned by tag in the workflow).
+# Domain-specific values (hosts, cookie domains, base URL) and all secrets are
+# passed by the workflow at deploy time, not stored here.
+
+image:
+  # Official release image. Keep in step with CHART_REF in deploy-gcp.yaml
+  # (the chart's appVersion), e.g. chart helm/v0.37.0 -> probod v0.364.0.
+  tag: "v0.364.0"
+
+# Managed services instead of the chart's bundled demo services.
+postgresql:
+  enabled: false
+seaweedfs:
+  enabled: false
+
+# The bundled HAProxy controller is not used: Google's load balancer is.
+haproxy-ingress:
+  enabled: false
+
+service:
+  annotations:
+    # Container-native load balancing (network endpoint groups).
+    cloud.google.com/neg: '{"ingress": true}'
+
+ingress:
+  enabled: true
+  className: ""
+  annotations:
+    kubernetes.io/ingress.class: "gce"
+    # Created by contrib/terraform/gcp-probo-infra (google_compute_global_address.ingress).
+    kubernetes.io/ingress.global-static-ip-name: "probo-ingress-ip"
+    # ManagedCertificate applied by the workflow before helm upgrade.
+    networking.gke.io/managed-certificates: "probo-cert"
+  tls: []
+
+probo:
+  trustCenter:
+    # TLS is terminated by the Google load balancer.
+    tlsMode: "external"
+  auth:
+    # Flip to true once the first admin account exists, then redeploy.
+    disableSignup: false
+  mailer:
+    senderName: "SMB Team Trust Center"
+  openai:
+    # Placeholder so startup succeeds: probod's default agent provider is
+    # "openai" and it refuses to start when that provider has no key. AI
+    # features fail at use time until the OPENAI_API_KEY secret is set
+    # (the workflow's --set-string overrides this value).
+    apiKey: "not-configured"
