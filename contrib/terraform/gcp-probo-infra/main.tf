@@ -255,3 +255,14 @@ resource "google_project_iam_member" "deploy_hmac_key_viewer" {
   role    = "roles/storage.hmacKeyAdmin"
   member  = "serviceAccount:${var.deploy_service_account_email}"
 }
+
+# Fixed public IP for the GKE Ingress (Google external HTTP(S) load
+# balancer). Referenced by name from the Ingress annotation
+# kubernetes.io/ingress.global-static-ip-name, so the DNS A record for
+# PROBO_DOMAIN never has to change across redeploys.
+resource "google_compute_global_address" "ingress" {
+  name    = "probo-ingress-ip"
+  project = var.project_id
+
+  depends_on = [google_project_service.this]
+}

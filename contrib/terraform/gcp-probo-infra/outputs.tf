@@ -63,3 +63,7 @@ output "gke_cluster_location" {
 output "s3_hmac_secret_secret_id" {
   value = google_secret_manager_secret.s3_hmac_secret.secret_id
 }
+
+output "ingress_ip_address" {
+  value = google_compute_global_address.ingress.address
+}
