@@ -42,8 +42,10 @@ probo:
     # TLS is terminated by the Google load balancer.
     tlsMode: "external"
   auth:
-    # Flip to true once the first admin account exists, then redeploy.
-    disableSignup: false
+    # Public sign-up off (Dec 14 2026, after the first admin account and the
+    # organization were created). New people join by invitation from the
+    # console. Probo then refuses any identity with no org membership.
+    disableSignup: true
   mailer:
     senderName: "SMB Team Trust Center"
     # Same Google Workspace SMTP relay sender AI Workforce Pro uses. The
