@@ -93,6 +93,13 @@ resource "google_sql_database_instance" "probo" {
       enabled                        = true
       point_in_time_recovery_enabled = true
     }
+
+    # Sunday 05:00 UTC, as set on the instance on Dec 4 2026. Without this
+    # block Terraform would clear the window and let Google pick any time.
+    maintenance_window {
+      day  = 7
+      hour = 5
+    }
   }
 
   # A safety net, not a substitute for a backup/restore drill: this only
@@ -254,4 +261,15 @@ resource "google_project_iam_member" "deploy_hmac_key_viewer" {
   project = var.project_id
   role    = "roles/storage.hmacKeyAdmin"
   member  = "serviceAccount:${var.deploy_service_account_email}"
+}
+
+# Fixed public IP for the GKE Ingress (Google external HTTP(S) load
+# balancer). Referenced by name from the Ingress annotation
+# kubernetes.io/ingress.global-static-ip-name, so the DNS A record for
+# PROBO_DOMAIN never has to change across redeploys.
+resource "google_compute_global_address" "ingress" {
+  name    = "probo-ingress-ip"
+  project = var.project_id
+
+  depends_on = [google_project_service.this]
 }

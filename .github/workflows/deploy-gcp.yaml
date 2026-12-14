@@ -1,77 +1,47 @@
 name: "Deploy to GCP (GKE)"
 
-# probod is a single stateful Go binary (API + GraphQL + MCP + background
-# workers + static frontends) backed by PostgreSQL, an S3-compatible store,
-# and headless Chrome. That shape does not fit Cloud Run (no split
-# worker process, no local disk), so this pushes the image built here to
-# Google Artifact Registry and deploys it with the chart already checked in
-# at contrib/helm/charts/probo via `helm upgrade`, onto GKE.
+# Deploys the official Probo release (image + Helm chart published by
+# getprobo/probo) onto GKE, behind Google's external HTTP(S) load balancer
+# with a Google-managed TLS certificate.
 #
-# Auth mirrors the existing team pattern: google-github-actions/auth with a
-# service-account key in GCP_SA_KEY (rather than Workload Identity
-# Federation).
+# Nothing is built from source here: syncing this fork with upstream does not
+# trigger a deploy. To upgrade Probo, bump CHART_REF below and image.tag in
+# contrib/gke/values-gke.yaml together (chart appVersion = probod version).
 #
-# This workflow provisions its own infrastructure on every run (Terraform
-# apply is idempotent — a no-op once things exist) via
-# contrib/terraform/gcp-probo-infra: the GKE cluster, the Cloud SQL Postgres
-# instance, the GCS bucket, and the Secret Manager entries it reads a few
-# steps later. Nothing needs to be created by hand first except the two
-# one-time bootstraps Terraform can't do for itself (enabling APIs, creating
-# its own state bucket) — see contrib/terraform/gcp-probo-infra/README.md.
-# provision-gcp-infra.yaml still exists for a manual `plan`/`apply` outside
-# a deploy (e.g. to preview a Terraform change), but is no longer a
-# prerequisite step you have to remember to run.
+# Every run applies contrib/terraform/gcp-probo-infra first (idempotent): GKE
+# cluster + node pool, Cloud SQL Postgres, GCS bucket, Secret Manager entries,
+# and the static IP the Ingress uses.
 #
-# Required repository/environment secrets:
-#   GCP_SA_KEY              service account JSON key. Needs Artifact
-#                           Registry writer, Cloud Build editor, and enough
-#                           to run `terraform apply` for the resources in
-#                           contrib/terraform/gcp-probo-infra (Compute,
-#                           Cloud SQL, Storage, Secret Manager, GKE, and
-#                           Project IAM admin — it's granting itself the
-#                           narrower runtime roles listed below as part of
-#                           that apply)
+# Required repository secrets:
+#   GCP_SA_KEY              service account JSON key (github-deployer)
 #   GCP_PROJECT_ID          GCP project id
-#   GCP_REGION              region for the Postgres instance, GCS bucket,
-#                           and GKE cluster
-#   GCS_BUCKET_NAME         globally unique bucket name to create/use
+#   GCP_REGION              region for Cloud SQL, GCS, and the GKE cluster
+#                           (must match the existing Cloud SQL instance)
+#   GKE_CLUSTER             GKE cluster name
+#   GKE_CLUSTER_LOCATION    must equal GCP_REGION (the cluster is regional)
+#   GCS_BUCKET_NAME         file storage bucket
 #   TF_STATE_BUCKET         GCS bucket holding this module's Terraform state
-#                           (create once by hand — see the module README)
-#   GKE_CLUSTER             GKE cluster name to create/use
-#   GKE_CLUSTER_LOCATION    must equal GCP_REGION (the cluster Terraform
-#                           creates is regional)
-#   GAR_LOCATION            Artifact Registry location, e.g. us-central1
-#   PROBO_DOMAIN            public hostname, e.g. probo.example.com
-#   PROBO_ENCRYPTION_KEY    openssl rand -base64 32
+#   PROBO_DOMAIN            console hostname, e.g. probo.example.com
+#   PROBO_ENCRYPTION_KEY    openssl rand -base64 32 (never rotate casually:
+#                           it encrypts data at rest)
 #   PROBO_COOKIE_SECRET     openssl rand -base64 32
 #   PROBO_PASSWORD_PEPPER   openssl rand -base64 32
 #   PROBO_TRUST_TOKEN_SECRET  openssl rand -base64 32
-#   PROBO_OAUTH2_SIGNING_KEY  PEM RSA private key (openssl genpkey ...)
-#   SMTP_ADDR / SMTP_USER / SMTP_PASSWORD
+#   PROBO_OAUTH2_SIGNING_KEY  PEM RSA private key
 #
-# Optional (added only when set):
+# Optional (email is skipped while unset):
+#   SMTP_ADDR / SMTP_USER / SMTP_PASSWORD
 #   OPENAI_API_KEY, ANTHROPIC_API_KEY
 #
-# Not required as secrets: POSTGRES_HOST/PASSWORD and S3_ACCESS_KEY_ID/
-# S3_SECRET_ACCESS_KEY. They're resolved at deploy time straight from the
-# infrastructure this workflow just applied — the DB host and HMAC access
-# key are looked up with gcloud, the DB password and HMAC secret key are
-# read from Secret Manager.
-#
-# Prerequisite this workflow does not create: the Artifact Registry Docker
-# repo named "probo" in GAR_LOCATION.
+# DNS: point an A record for PROBO_DOMAIN at the "probo-ingress-ip" global
+# address (printed at the end of each run). The Google-managed certificate
+# only becomes ACTIVE once that record resolves; allow up to ~60 minutes.
 
 on:
   push:
     branches: [main]
     paths:
-      - "cmd/**"
-      - "pkg/**"
-      - "apps/**"
-      - "packages/**"
-      - "Dockerfile"
-      - "entrypoint.sh"
-      - "contrib/helm/charts/probo/**"
+      - "contrib/gke/**"
       - "contrib/terraform/gcp-probo-infra/**"
       - ".github/workflows/deploy-gcp.yaml"
   workflow_dispatch: {}
@@ -83,48 +53,27 @@ concurrency:
 permissions:
   contents: "read"
 
+env:
+  # Upstream Helm chart release (tag in getprobo/probo).
+  CHART_REF: "helm/v0.37.0"
+  NAMESPACE: "probo"
+  RELEASE: "probo"
+
 jobs:
   deploy:
-    name: "build-and-deploy"
+    name: "deploy"
     runs-on: "ubuntu-latest"
     environment: production
     steps:
       - uses: "actions/checkout@v4"
+
+      - name: "Check out the upstream Helm chart"
+        uses: "actions/checkout@v4"
         with:
-          submodules: recursive
-
-      - uses: "./.github/actions/setup"
-
-      - name: "Build frontend apps"
-        run: |
-          npm --workspace @probo/emails run build
-          make relay
-          npm --workspace @probo/console run build
-          npm --workspace @probo/compliance-portal run build
-          npm --workspace @probo/employee-portal run build
-        env:
-          NODE_ENV: production
-
-      - name: "Generate Go code"
-        run: |
-          go generate ./pkg/server/api/connect/v1
-          go generate ./pkg/server/api/mcp/v1
-          go generate ./pkg/server/api/console/v1
-          go generate ./pkg/server/api/complianceportal/v1
-
-      - name: "Build probod binaries (linux/amd64)"
-        env:
-          CGO_ENABLED: "0"
-          GOOS: "linux"
-          GOARCH: "amd64"
-        run: |
-          VERSION="$(git rev-parse --short HEAD)"
-          BOOTSTRAP_VERSION="$(cat cmd/probod-bootstrap/VERSION)"
-          mkdir -p linux/amd64
-          go build -ldflags "-s -w -X 'main.version=${VERSION}' -X 'main.env=prod'" \
-            -gcflags="-e" -o linux/amd64/probod ./cmd/probod/main.go
-          go build -ldflags "-s -w -X 'main.version=${BOOTSTRAP_VERSION}'" \
-            -gcflags="-e" -o linux/amd64/probod-bootstrap ./cmd/probod-bootstrap/main.go
+          repository: "getprobo/probo"
+          ref: "${{ env.CHART_REF }}"
+          path: "upstream"
+          sparse-checkout: "contrib/helm/charts/probo"
 
       - name: "Authenticate to Google Cloud"
         uses: "google-github-actions/auth@v2"
@@ -146,13 +95,12 @@ jobs:
           TF_VAR_region: "${{ secrets.GCP_REGION }}"
           TF_VAR_bucket_name: "${{ secrets.GCS_BUCKET_NAME }}"
           TF_VAR_gke_cluster_name: "${{ secrets.GKE_CLUSTER }}"
+          # Sized for a low-traffic internal tool: one small node per zone
+          # (3 total in a regional cluster).
+          TF_VAR_gke_node_count: "1"
+          TF_VAR_gke_node_machine_type: "e2-standard-2"
+          TF_VAR_gke_node_disk_size_gb: "30"
         run: |
-          # Idempotent: creates the GKE cluster, Cloud SQL instance, GCS
-          # bucket, and Secret Manager entries on the first run, and is a
-          # no-op plan/apply on every run after that. See
-          # contrib/terraform/gcp-probo-infra/README.md for the one-time
-          # manual bootstrap (enabling APIs, creating the state bucket)
-          # this can't do for itself.
           DEPLOY_SA_EMAIL=$(echo '${{ secrets.GCP_SA_KEY }}' | jq -r .client_email)
 
           terraform init \
@@ -161,60 +109,6 @@ jobs:
 
           terraform apply -auto-approve \
             -var="deploy_service_account_email=${DEPLOY_SA_EMAIL}"
-
-      - name: "Compute image tag"
-        id: tag
-        run: echo "value=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: "Build and push Docker image via Cloud Build"
-        env:
-          IMAGE: "${{ secrets.GAR_LOCATION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/probo/probod"
-          TAG: "${{ steps.tag.outputs.value }}"
-        run: |
-          # `gcloud builds submit --tag` runs a plain `docker build` with no
-          # build args. The Dockerfile's COPY lines key off $TARGETPLATFORM,
-          # a buildx-only automatic ARG that the official multi-arch release
-          # pipeline gets from `docker buildx build --platform`; under a
-          # plain build it's empty, so COPY resolves to a path that doesn't
-          # exist and the build fails immediately. This inline Cloud Build
-          # config supplies it explicitly for this single-arch build.
-          cat > /tmp/cloudbuild.yaml <<'EOF'
-          steps:
-            - name: 'gcr.io/cloud-builders/docker'
-              args:
-                - build
-                - --build-arg
-                - TARGETPLATFORM=linux/amd64
-                - -t
-                - '$_IMAGE:$_TAG'
-                - .
-          images:
-            - '$_IMAGE:$_TAG'
-          EOF
-
-          # Submit async to avoid the log-streaming permission requirement.
-          BUILD=$(gcloud builds submit \
-            --config=/tmp/cloudbuild.yaml \
-            --substitutions="_IMAGE=${IMAGE},_TAG=${TAG}" \
-            --project "${{ secrets.GCP_PROJECT_ID }}" \
-            --async \
-            --format="value(name)")
-          BUILD_ID="${BUILD##*/}"
-          echo "Build submitted: $BUILD_ID"
-
-          for i in $(seq 1 90); do
-            STATUS=$(gcloud builds describe "$BUILD_ID" \
-              --project "${{ secrets.GCP_PROJECT_ID }}" \
-              --format="value(status)" 2>/dev/null || echo "UNKNOWN")
-            echo "[$i/90] Status: $STATUS"
-            case "$STATUS" in
-              SUCCESS) echo "Build succeeded"; exit 0 ;;
-              FAILURE|CANCELLED|TIMEOUT|INTERNAL_ERROR) echo "Build failed with status: $STATUS"; exit 1 ;;
-            esac
-            sleep 10
-          done
-          echo "Timed out waiting for build to complete"
-          exit 1
 
       - name: "Get GKE credentials"
         run: |
@@ -225,14 +119,35 @@ jobs:
       - name: "Install Helm"
         uses: "azure/setup-helm@v4"
 
+      - name: "Fetch chart dependencies"
+        working-directory: "upstream/contrib/helm/charts/probo"
+        run: |
+          # The bundled HAProxy subchart is disabled in values-gke.yaml, but
+          # Helm still requires declared dependencies to be present.
+          helm repo add haproxytech https://haproxytech.github.io/helm-charts
+          helm dependency build
+
+      - name: "Apply namespace and Google-managed certificate"
+        env:
+          PROBO_DOMAIN: "${{ secrets.PROBO_DOMAIN }}"
+        run: |
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          cat <<EOF | kubectl apply -f -
+          apiVersion: networking.gke.io/v1
+          kind: ManagedCertificate
+          metadata:
+            name: probo-cert
+            namespace: ${NAMESPACE}
+          spec:
+            domains:
+              - ${PROBO_DOMAIN}
+          EOF
+
       - name: "Resolve Postgres/GCS connection details"
         id: infra
         env:
           PROJECT: "${{ secrets.GCP_PROJECT_ID }}"
         run: |
-          # Resource names (instance, service account, secret ids) must
-          # match contrib/terraform/gcp-probo-infra's defaults — the
-          # "Provision infra" step above just applied that module.
           DB_HOST=$(gcloud sql instances describe probo-db \
             --project "$PROJECT" --format="value(ipAddresses[0].ipAddress)")
           DB_PASSWORD=$(gcloud secrets versions access latest \
@@ -253,24 +168,16 @@ jobs:
 
       - name: "Deploy with Helm"
         env:
-          IMAGE: "${{ secrets.GAR_LOCATION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/probo/probod"
-          TAG: "${{ steps.tag.outputs.value }}"
           PROBO_DOMAIN: "${{ secrets.PROBO_DOMAIN }}"
           PROBO_ENCRYPTION_KEY: "${{ secrets.PROBO_ENCRYPTION_KEY }}"
           PROBO_COOKIE_SECRET: "${{ secrets.PROBO_COOKIE_SECRET }}"
           PROBO_PASSWORD_PEPPER: "${{ secrets.PROBO_PASSWORD_PEPPER }}"
           PROBO_TRUST_TOKEN_SECRET: "${{ secrets.PROBO_TRUST_TOKEN_SECRET }}"
           PROBO_OAUTH2_SIGNING_KEY: "${{ secrets.PROBO_OAUTH2_SIGNING_KEY }}"
-          # Fixed values matching contrib/terraform/gcp-probo-infra's
-          # defaults (database_name/database_user variables) — change both
-          # sides together if you override them there.
-          POSTGRES_DATABASE: "probod"
-          POSTGRES_USERNAME: "probod"
           POSTGRES_HOST: "${{ steps.infra.outputs.db_host }}"
           POSTGRES_PASSWORD: "${{ steps.infra.outputs.db_password }}"
           S3_BUCKET: "${{ secrets.GCS_BUCKET_NAME }}"
           S3_REGION: "${{ secrets.GCP_REGION }}"
-          S3_ENDPOINT: "https://storage.googleapis.com"
           S3_ACCESS_KEY_ID: "${{ steps.infra.outputs.s3_access_key_id }}"
           S3_SECRET_ACCESS_KEY: "${{ steps.infra.outputs.s3_secret_access_key }}"
           SMTP_ADDR: "${{ secrets.SMTP_ADDR }}"
@@ -279,31 +186,39 @@ jobs:
           OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}"
           ANTHROPIC_API_KEY: "${{ secrets.ANTHROPIC_API_KEY }}"
         run: |
-          # A PEM private key can't safely go through --set-string (newlines,
-          # comma-splitting), so it's the one value written to a temp file
-          # and passed via --set-file. Everything else uses --set-string as
-          # discrete args, which sidesteps gcloud-style delimiter escaping
-          # entirely since each flag is its own argv entry.
+          # Domain-dependent values go in a generated file: --set on
+          # ingress.hosts[0].host would replace the whole list entry and
+          # drop its paths.
+          DOMAIN_VALUES="$(mktemp --suffix=.yaml)"
+          cat > "$DOMAIN_VALUES" <<EOF
+          ingress:
+            hosts:
+              - host: "${PROBO_DOMAIN}"
+                paths:
+                  - path: /
+                    pathType: Prefix
+          probo:
+            baseUrl: "${PROBO_DOMAIN}"
+            cors:
+              allowedOrigins:
+                - "https://${PROBO_DOMAIN}"
+            auth:
+              cookieDomain: "${PROBO_DOMAIN}"
+            trustAuth:
+              cookieDomain: "${PROBO_DOMAIN}"
+            customDomains:
+              cnameTarget: "${PROBO_DOMAIN}"
+          EOF
+
           SIGNING_KEY_FILE="$(mktemp)"
           printf '%s' "$PROBO_OAUTH2_SIGNING_KEY" > "$SIGNING_KEY_FILE"
 
           HELM_ARGS=(
             --install
-            --namespace probo --create-namespace
-            --set "image.repository=${IMAGE}"
-            --set "image.tag=${TAG}"
+            --namespace "$NAMESPACE"
+            -f contrib/gke/values-gke.yaml
+            -f "$DOMAIN_VALUES"
 
-            # Use managed Postgres/GCS, not the chart's bundled dev services.
-            --set "postgresql.enabled=false"
-            --set "seaweedfs.enabled=false"
-
-            --set "probo.baseUrl=${PROBO_DOMAIN}"
-            --set "probo.auth.cookieDomain=${PROBO_DOMAIN}"
-            --set "probo.trustAuth.cookieDomain=${PROBO_DOMAIN}"
-            --set "probo.cors.allowedOrigins[0]=https://${PROBO_DOMAIN}"
-            --set "ingress.hosts[0].host=${PROBO_DOMAIN}"
-            --set "ingress.tls[0].secretName=probo-tls"
-            --set "ingress.tls[0].hosts[0]=${PROBO_DOMAIN}"
             --set-string "probo.encryptionKey=${PROBO_ENCRYPTION_KEY}"
             --set-string "probo.auth.cookieSecret=${PROBO_COOKIE_SECRET}"
             --set-string "probo.auth.passwordPepper=${PROBO_PASSWORD_PEPPER}"
@@ -311,21 +226,25 @@ jobs:
             --set-file "probo.oauth2.signingKey=${SIGNING_KEY_FILE}"
 
             --set-string "postgresql.host=${POSTGRES_HOST}"
-            --set-string "postgresql.database=${POSTGRES_DATABASE}"
-            --set-string "postgresql.username=${POSTGRES_USERNAME}"
+            --set-string "postgresql.database=probod"
+            --set-string "postgresql.username=probod"
             --set-string "postgresql.password=${POSTGRES_PASSWORD}"
 
             --set-string "s3.bucket=${S3_BUCKET}"
             --set-string "s3.region=${S3_REGION}"
-            --set-string "s3.endpoint=${S3_ENDPOINT}"
+            --set-string "s3.endpoint=https://storage.googleapis.com"
             --set-string "s3.accessKeyId=${S3_ACCESS_KEY_ID}"
             --set-string "s3.secretAccessKey=${S3_SECRET_ACCESS_KEY}"
-
-            --set-string "probo.mailer.smtp.addr=${SMTP_ADDR}"
-            --set-string "probo.mailer.smtp.user=${SMTP_USER}"
-            --set-string "probo.mailer.smtp.password=${SMTP_PASSWORD}"
+            --set "s3.usePathStyle=true"
           )
 
+          if [ -n "$SMTP_ADDR" ]; then
+            HELM_ARGS+=(
+              --set-string "probo.mailer.smtp.addr=${SMTP_ADDR}"
+              --set-string "probo.mailer.smtp.user=${SMTP_USER}"
+              --set-string "probo.mailer.smtp.password=${SMTP_PASSWORD}"
+            )
+          fi
           if [ -n "$OPENAI_API_KEY" ]; then
             HELM_ARGS+=(--set-string "probo.openai.apiKey=${OPENAI_API_KEY}")
           fi
@@ -333,7 +252,17 @@ jobs:
             HELM_ARGS+=(--set-string "probo.anthropic.apiKey=${ANTHROPIC_API_KEY}")
           fi
 
-          helm upgrade probo contrib/helm/charts/probo "${HELM_ARGS[@]}" \
-            --wait --timeout 10m
+          helm upgrade "$RELEASE" upstream/contrib/helm/charts/probo "${HELM_ARGS[@]}" \
+            --wait --timeout 15m
 
-          rm -f "$SIGNING_KEY_FILE"
+          rm -f "$SIGNING_KEY_FILE" "$DOMAIN_VALUES"
+
+      - name: "Show public IP and certificate status"
+        if: always()
+        run: |
+          echo "Ingress IP (point the DNS A record here):"
+          gcloud compute addresses describe probo-ingress-ip --global \
+            --project "${{ secrets.GCP_PROJECT_ID }}" --format="value(address)" || true
+          kubectl -n "$NAMESPACE" get pods,ingress || true
+          kubectl -n "$NAMESPACE" get managedcertificate probo-cert \
+            -o jsonpath='{.status.certificateStatus}{"\n"}' || true
