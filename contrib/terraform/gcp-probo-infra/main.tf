@@ -70,7 +70,7 @@ resource "google_sql_database_instance" "probo" {
   name             = var.sql_instance_name
   project          = var.project_id
   region           = var.region
-  database_version = "POSTGRES_16"
+  database_version = "POSTGRES_18"
 
   depends_on = [google_service_networking_connection.private_vpc_connection]
 
