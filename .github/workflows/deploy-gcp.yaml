@@ -152,7 +152,7 @@ jobs:
             --project "$PROJECT" --format="value(ipAddresses[0].ipAddress)")
           DB_PASSWORD=$(gcloud secrets versions access latest \
             --secret=probo-db-password --project "$PROJECT")
-          S3_ACCESS_KEY_ID=$(gcloud storage hmac keys list \
+          S3_ACCESS_KEY_ID=$(gcloud storage hmac list \
             --service-account="probo-storage@${PROJECT}.iam.gserviceaccount.com" \
             --project "$PROJECT" --format="value(accessId)" --limit=1)
           S3_SECRET_ACCESS_KEY=$(gcloud secrets versions access latest \
