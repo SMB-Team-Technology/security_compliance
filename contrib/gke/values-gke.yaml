@@ -46,6 +46,12 @@ probo:
     disableSignup: false
   mailer:
     senderName: "SMB Team Trust Center"
+    # Same Google Workspace SMTP relay sender AI Workforce Pro uses. The
+    # relay host, user and password come from the SMTP_* repo secrets.
+    senderEmail: "noreply@smbteam.com"
+    smtp:
+      # Google's relay rejects bare-IP/localhost EHLO names.
+      helloName: "probo.smbteam.com"
   openai:
     # Placeholder so startup succeeds: probod's default agent provider is
     # "openai" and it refuses to start when that provider has no key. AI
