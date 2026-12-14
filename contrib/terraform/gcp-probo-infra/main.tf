@@ -93,6 +93,13 @@ resource "google_sql_database_instance" "probo" {
       enabled                        = true
       point_in_time_recovery_enabled = true
     }
+
+    # Sunday 05:00 UTC, as set on the instance on Dec 4 2026. Without this
+    # block Terraform would clear the window and let Google pick any time.
+    maintenance_window {
+      day  = 7
+      hour = 5
+    }
   }
 
   # A safety net, not a substitute for a backup/restore drill: this only
